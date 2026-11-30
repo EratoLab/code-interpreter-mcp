@@ -1,9 +1,9 @@
 use std::{
     borrow::Cow,
-    collections::HashSet,
-    io::{self, Write},
+    collections::{BTreeMap, HashSet},
+    io::{self, Read, Write},
     net::SocketAddr,
-    path::{Component, Path},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,7 +24,7 @@ use rmcp::{
     Json, ServerHandler,
     handler::server::tool::ToolRouter,
     handler::server::wrapper::Parameters,
-    model::{ProgressNotificationParam, ProtocolVersion},
+    model::{CallToolResult, ContentBlock, ProgressNotificationParam, ProtocolVersion},
     schemars,
     service::{RequestContext, RoleServer},
     tool, tool_handler, tool_router,
@@ -35,10 +35,14 @@ use rmcp::{
 use serde::{Deserialize, Serialize};
 
 use code_interpreter_mcp::metrics as app_metrics;
+#[cfg(test)]
+mod master_files_tests;
 mod runtime;
 mod tokio_workers;
-use code_interpreter_mcp::config::{AppConfig, CodeSnippetsConfig};
-use code_interpreter_mcp::input_limits::{BYTES_PER_KB, InputLimits, MAX_CODE_BYTES, MAX_FILES};
+use code_interpreter_mcp::config::{AppConfig, CodeSnippetsConfig, MasterFile};
+use code_interpreter_mcp::input_limits::{
+    BYTES_PER_KB, InputLimits, MAX_CODE_BYTES, MAX_FILES, validate_relative_path,
+};
 use runtime::PyodideRuntime;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
@@ -244,6 +248,7 @@ impl Drop for PendingExecution<'_> {
 struct CodeInterpreterMcpServer {
     runtime: PyodideRuntime,
     code_snippets: CodeSnippetsConfig,
+    master_files: Arc<BTreeMap<String, MasterFile>>,
     search_min_hits: usize,
     input_limits: InputLimits,
     tool_router: ToolRouter<Self>,
@@ -269,6 +274,7 @@ impl CodeInterpreterMcpServer {
         Ok(Self {
             runtime: PyodideRuntime::new(config).await?,
             code_snippets,
+            master_files: Arc::new(config.master_files.visible_files()),
             search_min_hits: config.search.min_hits,
             input_limits,
             tool_router: Self::configured_tool_router(config),
@@ -286,6 +292,10 @@ impl CodeInterpreterMcpServer {
         if !config.code_snippets.enabled {
             tool_router.disable_route("list_code_snippets");
             tool_router.disable_route("get_code_snippet");
+        }
+        if !config.master_files.enabled {
+            tool_router.disable_route("list_master_file");
+            tool_router.disable_route("get_master_file");
         }
         tool_router
     }
@@ -413,6 +423,61 @@ impl CodeInterpreterMcpServer {
                 });
         Json(GetCodeSnippetOutput { snippet })
     }
+
+    #[tool(description = "List available master files by ID, title, description, and tags.")]
+    fn list_master_file(
+        &self,
+        Parameters(_): Parameters<ListMasterFileRequest>,
+    ) -> Json<ListMasterFileOutput> {
+        let mut call = app_metrics::ToolCall::new("list_master_file");
+        let master_files = self
+            .master_files
+            .iter()
+            .map(|(id, file)| MasterFileSummary::new(id, file))
+            .collect();
+        call.finish("success");
+        Json(ListMasterFileOutput { master_files })
+    }
+
+    #[tool(
+        description = "Retrieve one master file by its catalog ID, with its metadata and usage instructions. Pass the returned file to run_python_code as a workspace input."
+    )]
+    async fn get_master_file(
+        &self,
+        Parameters(request): Parameters<GetMasterFileRequest>,
+    ) -> Result<Json<GetMasterFileOutput>, CallToolResult> {
+        let mut call = app_metrics::ToolCall::new("get_master_file");
+        let id = request.id;
+        let error = |message| {
+            CallToolResult::error(vec![ContentBlock::text(format!(
+                "Master file {id:?} {message}"
+            ))])
+        };
+        let Some(file) = self.master_files.get(&id).cloned() else {
+            call.finish("validation_error");
+            return Err(error("is not available in the catalog"));
+        };
+
+        let summary = MasterFileSummary::new(&id, &file);
+        let usage_instructions = file.usage_instructions.clone();
+        let limit = self.input_limits.max_file_bytes();
+        let output = match tokio::task::spawn_blocking(move || read_master_file(&file, limit))
+            .await
+            .unwrap_or(Err("could not be read"))
+        {
+            Ok(output) => output,
+            Err(message) => {
+                call.finish("runtime_failure");
+                return Err(error(message));
+            }
+        };
+        call.finish("success");
+        Ok(Json(GetMasterFileOutput {
+            summary,
+            usage_instructions,
+            files: [output],
+        }))
+    }
 }
 
 #[tool_handler(router = self.tool_router,
@@ -488,6 +553,99 @@ struct CodeSnippetDetails {
     required_python_packages: Vec<String>,
     tags: Vec<String>,
     code_snippet: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListMasterFileRequest {}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct ListMasterFileOutput {
+    master_files: Vec<MasterFileSummary>,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct MasterFileSummary {
+    id: String,
+    title: String,
+    description: Option<String>,
+    tags: Vec<String>,
+}
+
+impl MasterFileSummary {
+    fn new(id: &str, file: &MasterFile) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: file.title.clone(),
+            description: file.description.clone(),
+            tags: file.tags.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GetMasterFileRequest {
+    /// ID returned by list_master_file.
+    id: String,
+}
+
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+struct GetMasterFileOutput {
+    #[serde(flatten)]
+    summary: MasterFileSummary,
+    usage_instructions: Option<String>,
+    files: [OutputFile; 1],
+}
+
+fn read_master_file(file: &MasterFile, limit: usize) -> Result<OutputFile, &'static str> {
+    const UNREADABLE: &str = "could not be read as a regular file";
+    const OVERSIZED: &str = "exceeds the per-file limit (input_limits.max_file_kb)";
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Opening a FIFO must complete before we can reject it as nonregular.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let opened = options.open(&file.path).map_err(|_| UNREADABLE)?;
+    let metadata = opened.metadata().map_err(|_| UNREADABLE)?;
+    if !metadata.is_file() {
+        return Err(UNREADABLE);
+    }
+    let limit = limit as u64;
+    if metadata.len() > limit {
+        return Err(OVERSIZED);
+    }
+    let mut bytes = Vec::new();
+    opened
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| UNREADABLE)?;
+    if bytes.len() as u64 > limit {
+        return Err(OVERSIZED);
+    }
+    let path = file.basename().to_owned();
+    let extension = Path::new(&path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .unwrap_or_default();
+    let mime_type = match extension.to_ascii_lowercase().as_str() {
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "potx" => "application/vnd.openxmlformats-officedocument.presentationml.template",
+        "ppsx" => "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+        "pptm" => "application/vnd.ms-powerpoint.presentation.macroEnabled.12",
+        "potm" => "application/vnd.ms-powerpoint.template.macroEnabled.12",
+        "ppsm" => "application/vnd.ms-powerpoint.slideshow.macroEnabled.12",
+        "ppt" | "pot" | "pps" => "application/vnd.ms-powerpoint",
+        _ => "application/octet-stream",
+    };
+    Ok(OutputFile {
+        path,
+        content_base64: BASE64.encode(bytes),
+        mime_type: mime_type.to_owned(),
+    })
 }
 
 fn snippet_is_included(id: &str, config: &CodeSnippetsConfig) -> bool {
@@ -576,29 +734,6 @@ fn validate_request(request: RunPythonCodeRequest, limits: InputLimits) -> Resul
         files,
         timeout_ms,
     })
-}
-
-fn validate_relative_path(value: &str) -> Result<String> {
-    if value.is_empty() || value.contains('\0') || value.contains('\\') {
-        bail!("file paths must be non-empty POSIX relative paths");
-    }
-
-    let path = Path::new(value);
-    if path.is_absolute() {
-        bail!("absolute file path is not allowed: {value}");
-    }
-
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
-            _ => bail!("file path may not contain '.' or '..': {value}"),
-        }
-    }
-    if parts.is_empty() {
-        bail!("file path must name a file");
-    }
-    Ok(parts.join("/"))
 }
 
 fn http_server_config(config: &AppConfig, limits: InputLimits) -> StreamableHttpServerConfig {
@@ -777,6 +912,7 @@ mod tests {
         let server = CodeInterpreterMcpServer {
             runtime,
             code_snippets: config.code_snippets.clone(),
+            master_files: Arc::new(config.master_files.visible_files()),
             search_min_hits: config.search.min_hits,
             input_limits: config.input_limits.validate().unwrap(),
             tool_router: CodeInterpreterMcpServer::configured_tool_router(&config),

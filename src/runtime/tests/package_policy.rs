@@ -151,6 +151,7 @@ async fn call_download_tool(
         runtime,
         input_limits: config.input_limits.validate().unwrap(),
         code_snippets: config.code_snippets.clone(),
+        master_files: Arc::new(config.master_files.visible_files()),
         search_min_hits: config.search.min_hits,
         tool_router: crate::CodeInterpreterMcpServer::configured_tool_router(config),
     };

@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use facet::Facet;
 use serde::Deserialize;
 
-use crate::input_limits::InputLimitsConfig;
+use crate::input_limits::{InputLimitsConfig, validate_relative_path};
 
 const DEFAULT_BIND_ADDRESS: &str = "127.0.0.1:8000";
 const DEFAULT_MAX_WORKERS: usize = 2;
@@ -39,6 +39,8 @@ pub struct AppConfig {
     pub package_cache_dir: Option<PathBuf>,
     #[serde(default)]
     pub code_snippets: CodeSnippetsConfig,
+    #[serde(default)]
+    pub master_files: MasterFilesConfig,
     #[serde(default)]
     pub search: SearchConfig,
     #[serde(default)]
@@ -160,6 +162,75 @@ pub struct CodeSnippet {
     #[serde(default)]
     pub tags: Vec<String>,
     pub code_snippet: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Facet)]
+#[serde(default)]
+pub struct MasterFilesConfig {
+    pub enabled: bool,
+    pub include_master_file_ids: Vec<String>,
+    pub include_master_file_tags: Vec<String>,
+    pub exclude_master_file_ids: Vec<String>,
+    pub files: BTreeMap<String, MasterFile>,
+}
+
+#[derive(Debug, Clone, Deserialize, Facet)]
+pub struct MasterFile {
+    pub title: String,
+    pub path: String,
+    pub description: Option<String>,
+    pub usage_instructions: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl MasterFile {
+    pub fn basename(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or_default()
+    }
+}
+
+impl MasterFilesConfig {
+    fn validate(&self) -> Result<()> {
+        for (id, file) in &self.files {
+            if file.title.trim().is_empty() {
+                bail!("master file {id:?} must have a nonblank title");
+            }
+            let basename = file.basename();
+            if !file.path.starts_with('/')
+                || !Path::new(&file.path).is_absolute()
+                || file.path.contains('\0')
+                || validate_relative_path(basename).is_err()
+                // Erato also requires these characters to be absent in output filenames.
+                || basename.contains(':')
+                || basename.chars().any(char::is_control)
+            {
+                bail!("master file {id:?} must have an absolute path with a valid input filename");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn visible_files(&self) -> BTreeMap<String, MasterFile> {
+        if !self.enabled {
+            return BTreeMap::new();
+        }
+        let include_all =
+            self.include_master_file_ids.is_empty() && self.include_master_file_tags.is_empty();
+        self.files
+            .iter()
+            .filter(|(id, file)| {
+                !self.exclude_master_file_ids.contains(id)
+                    && (include_all
+                        || self.include_master_file_ids.contains(id)
+                        || file
+                            .tags
+                            .iter()
+                            .any(|tag| self.include_master_file_tags.contains(tag)))
+            })
+            .map(|(id, file)| (id.clone(), file.clone()))
+            .collect()
+    }
 }
 
 fn default_runtime_package_installation() -> bool {
@@ -307,9 +378,11 @@ impl AppConfig {
                 .with_context(|| format!("invalid TOML in {}", path.display()))?;
             merge(&mut merged, value);
         }
-        merged
+        let config: Self = merged
             .try_into()
-            .context("invalid code-interpreter-mcp configuration")
+            .context("invalid code-interpreter-mcp configuration")?;
+        config.master_files.validate()?;
+        Ok(config)
     }
 }
 
@@ -409,6 +482,137 @@ fn merge(base: &mut toml::Value, incoming: toml::Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn master_files_merge_catalog_and_replace_filters() {
+        assert!(!AppConfig::from_files(&[]).unwrap().master_files.enabled);
+        let directory = env::temp_dir().join(format!("ermcp-master-config-{}", std::process::id()));
+        fs::create_dir(&directory).unwrap();
+        let base = directory.join("base.toml");
+        let deployment = directory.join("deployment.toml");
+        fs::write(
+            &base,
+            r#"
+            [master_files]
+            enabled = true
+            include_master_file_ids = ["case_mismatch"]
+            include_master_file_tags = ["obsolete"]
+            [master_files.files.by_tag]
+            title = "Base title"
+            path = "/assets/deck.pptx"
+            description = "Inherited description"
+            tags = ["obsolete"]
+            [master_files.files.excluded]
+            title = "Excluded"
+            path = "/assets/excluded.pptx"
+            tags = ["presentation"]
+            [master_files.files.case_mismatch]
+            title = "Case mismatch"
+            path = "/assets/hidden.pptx"
+            tags = ["Presentation"]
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            &deployment,
+            r#"
+            [master_files]
+            include_master_file_ids = ["by_id", "excluded", "CASE_MISMATCH", "unknown"]
+            include_master_file_tags = ["presentation"]
+            exclude_master_file_ids = ["excluded", "unknown"]
+            [master_files.files.by_tag]
+            title = "Deployment title"
+            tags = ["presentation"]
+            usage_instructions = "Start here."
+            [master_files.files.by_id]
+            title = "By ID"
+            path = "/assets/manual.potx"
+            "#,
+        )
+        .unwrap();
+
+        let mut config = AppConfig::from_files(&[base, deployment])
+            .unwrap()
+            .master_files;
+        let visible = config.visible_files();
+        assert_eq!(
+            visible.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["by_id", "by_tag"]
+        );
+        let by_tag = &visible["by_tag"];
+        assert_eq!(by_tag.title, "Deployment title");
+        assert_eq!(by_tag.path, "/assets/deck.pptx");
+        assert_eq!(by_tag.description.as_deref(), Some("Inherited description"));
+        assert_eq!(by_tag.usage_instructions.as_deref(), Some("Start here."));
+        assert_eq!(by_tag.tags, ["presentation"]);
+        assert!(visible["by_id"].tags.is_empty());
+
+        let clear = directory.join("clear.toml");
+        fs::write(
+            &clear,
+            "[master_files]\ninclude_master_file_ids = []\ninclude_master_file_tags = []\n",
+        )
+        .unwrap();
+        let cleared = AppConfig::from_files(&[
+            directory.join("base.toml"),
+            directory.join("deployment.toml"),
+            clear,
+        ])
+        .unwrap()
+        .master_files;
+        assert_eq!(
+            cleared.visible_files().into_keys().collect::<Vec<_>>(),
+            ["by_id", "by_tag", "case_mismatch"]
+        );
+        config.enabled = false;
+        assert!(config.visible_files().is_empty());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn master_files_validate_required_fields_and_path_syntax() {
+        for (entry, error) in [
+            ("path = '/assets/x.pptx'", "missing field `title`"),
+            ("title = 'Deck'", "missing field `path`"),
+            ("title = '  '\npath = '/assets/x.pptx'", "nonblank title"),
+            ("title = 'Deck'\npath = 'x.pptx'", "valid input filename"),
+            ("title = 'Deck'\npath = '/assets/'", "valid input filename"),
+            ("title = 'Deck'\npath = '/assets/.'", "valid input filename"),
+            (
+                "title = 'Deck'\npath = '/assets/..'",
+                "valid input filename",
+            ),
+            (
+                "title = 'Deck'\npath = '/assets/bad:name.pptx'",
+                "valid input filename",
+            ),
+            (
+                r#"title = "Deck"
+path = "/assets/bad\nname.pptx""#,
+                "valid input filename",
+            ),
+            (
+                r"title = 'Deck'
+path = '/assets/bad\name.pptx'",
+                "valid input filename",
+            ),
+            (
+                r#"title = "Deck"
+path = "/bad\u0000dir/x.pptx""#,
+                "valid input filename",
+            ),
+        ] {
+            let path = env::temp_dir().join(format!(
+                "ermcp-invalid-master-config-{}.toml",
+                std::process::id()
+            ));
+            fs::write(&path, format!("[master_files.files.sample]\n{entry}")).unwrap();
+            let result = AppConfig::from_files(std::slice::from_ref(&path));
+            fs::remove_file(path).unwrap();
+            let message = format!("{:#}", result.unwrap_err());
+            assert!(message.contains(error), "{message}");
+        }
+    }
 
     #[test]
     fn prometheus_defaults_merge_environment_and_validation() {
