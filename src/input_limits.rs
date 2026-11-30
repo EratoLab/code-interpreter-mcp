@@ -8,6 +8,29 @@ pub const BYTES_PER_KB: usize = 1024;
 const MAX_CONFIGURED_FILE_KB: usize = 1024 * 1024;
 const HTTP_HEADROOM_BYTES: usize = 8 * 1024 * 1024;
 
+pub fn validate_relative_path(value: &str) -> Result<String> {
+    if value.is_empty() || value.contains('\0') || value.contains('\\') {
+        bail!("file paths must be non-empty POSIX relative paths");
+    }
+
+    let path = Path::new(value);
+    if path.is_absolute() {
+        bail!("absolute file path is not allowed: {value}");
+    }
+
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            _ => bail!("file path may not contain '.' or '..': {value}"),
+        }
+    }
+    if parts.is_empty() {
+        bail!("file path must name a file");
+    }
+    Ok(parts.join("/"))
+}
+
 #[derive(Debug, Clone, Deserialize, Facet)]
 #[serde(default)]
 pub struct InputLimitsConfig {
@@ -156,3 +179,4 @@ mod tests {
         );
     }
 }
+use std::path::{Component, Path};

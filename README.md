@@ -1,6 +1,6 @@
 # code-interpreter-mcp
 
-An MCP Streamable HTTP server exposing one tool, `run_python_code`. Python runs
+An MCP Streamable HTTP server for running Python with `run_python_code`. Python runs
 in a fresh [Pyodide](https://pyodide.org/) WebAssembly instance embedded
 directly in Rust through `deno_core`; no browser, Node.js process, Bun process,
 or Deno executable is used at runtime.
@@ -238,6 +238,56 @@ Both snippet tools are enabled by default and can be hidden with
 `enabled = false`. If either include list is non-empty, a snippet is included
 when its ID is listed or it has at least one listed tag. Excluded IDs take
 precedence. `required_python_packages` and `tags` default to empty lists.
+
+### Configured master files
+
+Enable `[master_files]` to offer presentation masters and other document
+templates by ID. Both tools are disabled by default.
+
+Mount the asset directory read-only in the container, for example with Docker's
+`--mount type=bind,source=/srv/master-files,target=/app/master-files,readonly`.
+Reference each mounted file by its absolute path in the server's TOML configuration.
+
+```toml
+[master_files]
+enabled = true
+include_master_file_ids = []
+include_master_file_tags = ["presentation"]
+exclude_master_file_ids = []
+
+[master_files.files.company_presentation]
+title = "Company presentation master"
+path = "/app/master-files/company-presentation.pptx"
+description = "Branded PowerPoint deck with title, section, and content layouts."
+usage_instructions = """
+Open this deck as the base for a new presentation.
+Use its existing layouts and theme, then save the result under a new filename.
+"""
+tags = ["presentation", "branding"]
+```
+
+Titles must be nonblank, and each path must end in a valid Python input
+filename. Erato file outputs also require filenames without colons or control
+characters. Descriptions and usage instructions are optional and default to
+`null`. Tags and filters default to empty lists. If both include lists are empty,
+every catalog entry is eligible. Otherwise, an entry must match an included ID
+or at least one included tag. Matches are exact and case-sensitive, and excluded
+IDs take precedence.
+
+TOML files merge in the usual loading order. Later files can add IDs and
+override individual fields of existing entries. Arrays replace earlier values
+in full. Use `[]` to clear an inherited filter and `exclude_master_file_ids`
+to hide an inherited entry.
+
+1. Call `list_master_file` with no arguments to get the visible IDs, titles,
+   descriptions, and tags in ID order.
+2. Call `get_master_file` with an ID from the list, such as
+   `{"id":"company_presentation"}`. The result also includes usage instructions
+   and one annotated file entry with `path`, `content_base64`, and `mime_type`.
+   The file must be readable and fit within `input_limits.max_file_kb`.
+3. Pass the returned `path` and `content_base64` as an entry in
+   `run_python_code`'s `files` input. Python can read the example deck at
+   `/workspace/company-presentation.pptx`.
 
 ### micropip
 
@@ -595,7 +645,8 @@ paths, package names, URLs, session IDs, or error messages.
 | `execution_rejections_total` | Counter | `reason`: `validation`, `queue_full`, `shutdown` |
 | `worker_unexpected_exits_total` | Counter | Worker exits outside normal shutdown, including panics |
 
-Tool labels are `run_python_code`, `list_code_snippets`, `get_code_snippet`.
+Tool labels are `run_python_code`, `list_code_snippets`, `get_code_snippet`,
+`list_master_file`, and `get_master_file`.
 Tool outcomes are `success`, `validation_error`, `overload`, `python_error`,
 `timeout`, `memory_limit`, `cancelled`, `runtime_failure`. Structured tool results determine
 outcomes, not HTTP status. These metrics cover handlers entered after MCP argument
