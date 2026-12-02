@@ -182,7 +182,12 @@ host list. During execution, Python can also reach the package hosts when
 runtime installation is enabled. A host in both lists remains available for
 general downloads when runtime installation is disabled.
 
-Both settings accept hostnames and their subdomains. The server checks the
+In both settings, a plain hostname such as `trilux.io` permits that host and
+all its subdomains. Use `allowed_hosts = ["*.trilux.io"]` to permit only
+descendants, including `assets.trilux.io` and `cdn.assets.trilux.io`.
+The wildcard matches complete labels and excludes the bare `trilux.io`.
+
+The server checks the
 scheme and hostname of the initial URL and each redirect against the active
 policy. Use a direct HTTPS URL or include every host needed by its redirects.
 

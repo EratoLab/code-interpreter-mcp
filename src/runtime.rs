@@ -1218,6 +1218,13 @@ fn validate_network_url<'a>(url: &'a Url, allowed_hosts: &HashSet<String>) -> Re
         .context("network URL does not contain a host")?;
     if host == PYODIDE_ORIGIN
         || !allowed_hosts.iter().any(|allowed| {
+            if let Some(suffix) = allowed.strip_prefix('*').filter(|s| s.starts_with('.')) {
+                return suffix.len() > 1
+                    && !suffix.contains('*')
+                    && host
+                        .strip_suffix(suffix)
+                        .is_some_and(|labels| labels.split('.').all(|label| !label.is_empty()));
+            }
             host == allowed
                 || host
                     .strip_suffix(allowed)
