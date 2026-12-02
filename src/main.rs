@@ -37,6 +37,8 @@ use serde::{Deserialize, Serialize};
 use code_interpreter_mcp::metrics as app_metrics;
 #[cfg(test)]
 mod master_files_tests;
+#[cfg(test)]
+mod mcp_test_server;
 mod runtime;
 mod tokio_workers;
 use code_interpreter_mcp::config::{AppConfig, CodeSnippetsConfig, MasterFile};
@@ -126,6 +128,14 @@ pub(crate) struct RunPythonCodeOutput {
 }
 
 impl RunPythonCodeOutput {
+    fn into_tool_result(self) -> Result<Json<Self>, Json<Self>> {
+        if self.success {
+            Ok(Json(self))
+        } else {
+            Err(Json(self))
+        }
+    }
+
     pub(crate) fn outcome(&self) -> &'static str {
         if self.success {
             return "success";
@@ -305,14 +315,14 @@ impl CodeInterpreterMcpServer {
         &self,
         Parameters(request): Parameters<RunPythonCodeRequest>,
         context: RequestContext<RoleServer>,
-    ) -> Json<RunPythonCodeOutput> {
+    ) -> Result<Json<RunPythonCodeOutput>, Json<RunPythonCodeOutput>> {
         let mut call = app_metrics::ToolCall::new("run_python_code");
         let request = match validate_request(request, self.input_limits) {
             Ok(request) => request,
             Err(error) => {
                 app_metrics::rejection("validation");
                 call.finish("validation_error");
-                return Json(RunPythonCodeOutput::validation(error.to_string()));
+                return RunPythonCodeOutput::validation(error.to_string()).into_tool_result();
             }
         };
 
@@ -321,13 +331,12 @@ impl CodeInterpreterMcpServer {
             Ok(submitted) => submitted,
             Err(_) if !self.runtime.health().is_ready() => {
                 call.finish("runtime_failure");
-                return Json(RunPythonCodeOutput::runtime(
-                    "Worker pool is not accepting executions",
-                ));
+                return RunPythonCodeOutput::runtime("Worker pool is not accepting executions")
+                    .into_tool_result();
             }
             Err(_) => {
                 call.finish("overload");
-                return Json(RunPythonCodeOutput::overloaded());
+                return RunPythonCodeOutput::overloaded().into_tool_result();
             }
         };
 
@@ -348,12 +357,12 @@ impl CodeInterpreterMcpServer {
                 result = &mut response => {
                     let output = result.unwrap_or_else(|_| RunPythonCodeOutput::runtime("Worker ended before returning a result"));
                     call.finish(output.outcome());
-                    return Json(output);
+                    return output.into_tool_result();
                 }
                 _ = request_cancellation.cancelled() => {
                     cancellation.store(true, Ordering::Release);
                     self.runtime.cancel_queued(job_id);
-                    return Json(RunPythonCodeOutput::failure("cancelled", "Request cancelled", None, false));
+                    return RunPythonCodeOutput::failure("cancelled", "Request cancelled", None, false).into_tool_result();
                 }
                 _ = progress_interval.tick(), if progress_token.is_some() => {
                     let Some(position) = self.runtime.queue_position(job_id) else {
@@ -906,6 +915,50 @@ async fn async_main() -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::Value;
+
+    #[tokio::test]
+    async fn python_tool_status_preserves_diagnostics_and_partial_files() {
+        let config: AppConfig = toml::from_str("runtime_package_installation = false\n[workers]\nmax_workers = 1\nprewarmed_workers = 0").unwrap();
+        let server = CodeInterpreterMcpServer::new(&config).await.unwrap();
+        let mcp = crate::mcp_test_server::McpTestServer::start(&config, server).await;
+        for (code, failed, wrote_file) in [
+            ("print('ok')", false, false),
+            ("raise ValueError('test')", true, false),
+            (
+                "from pathlib import Path\nPath('/workspace/partial.txt').write_text('saved')\nraise ValueError('test')",
+                true,
+                true,
+            ),
+        ] {
+            let response = mcp
+                .call("run_python_code", serde_json::json!({"code": code}))
+                .await;
+            let result = &response["result"];
+            let output = &result["structuredContent"];
+            assert_eq!(result["isError"], failed, "{response}");
+            assert_eq!(output["success"], !failed);
+            let text: Value =
+                serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(&text, output);
+            if failed {
+                assert_eq!(output["error"]["kind"], "python");
+                assert!(
+                    output["error"]["traceback"]
+                        .as_str()
+                        .unwrap()
+                        .contains("ValueError: test")
+                );
+            } else {
+                assert_eq!(output["stdout"], "ok\n");
+            }
+            if wrote_file {
+                assert_eq!(output["files"][0]["path"], "partial.txt");
+                assert_eq!(output["files"][0]["content_base64"], BASE64.encode("saved"));
+            } else {
+                assert!(output.get("files").is_none());
+            }
+        }
+    }
 
     fn test_server(runtime: PyodideRuntime) -> (AppConfig, CodeInterpreterMcpServer) {
         let config: AppConfig = toml::from_str("").unwrap();
