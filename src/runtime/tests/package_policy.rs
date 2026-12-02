@@ -1,6 +1,63 @@
 use super::*;
 use https_fixture::{HttpsFixture, WHEEL};
 
+#[test]
+fn nested_wildcard_excludes_its_base_host() {
+    let hosts = HashSet::from(["*.assets.trilux.io".to_owned()]);
+    let base = Url::parse("https://assets.trilux.io/download").unwrap();
+    let child = Url::parse("https://cdn.assets.trilux.io/download").unwrap();
+
+    let error = validate_network_url(&base, &hosts).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "network host is not allowlisted: assets.trilux.io"
+    );
+    assert_eq!(
+        validate_network_url(&child, &hosts).unwrap(),
+        "cdn.assets.trilux.io"
+    );
+}
+
+#[tokio::test]
+async fn wildcard_downloads_check_direct_and_redirect_hosts() {
+    let fixture = HttpsFixture::start().await;
+    let config: AppConfig =
+        toml::from_str("allowed_hosts = [' *.General.TEST ', 'shared.test']").unwrap();
+    let config = RuntimeConfig::new(&config, || fixture.client_builder()).unwrap();
+    for (host, path) in [
+        ("sub.general.test", "/download"),
+        ("shared.test", "/allowed-redirect"),
+    ] {
+        assert_eq!(
+            fetch_url(&config, true, &fixture.url(host, path))
+                .await
+                .unwrap()
+                .bytes,
+            b"fixture data"
+        );
+    }
+    let deep = Url::parse("https://cdn.assets.general.test/download").unwrap();
+    validate_network_url(&deep, &config.user_downloads.allowed_hosts).unwrap();
+    for (host, path, denied) in [
+        ("general.test", "/download", "general.test"),
+        ("notgeneral.test", "/download", "notgeneral.test"),
+        (
+            "sub.general.test.example.org",
+            "/download",
+            "sub.general.test.example.org",
+        ),
+        ("sub.general.test", "/blocked-host", "unlisted.test"),
+    ] {
+        let error = fetch_url(&config, true, &fixture.url(host, path))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains(&format!("network host is not allowlisted: {denied}")),
+            "{error:#}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn download_policy_checks_redirects_and_scopes_cached_responses() {
     let fixture = HttpsFixture::start().await;
