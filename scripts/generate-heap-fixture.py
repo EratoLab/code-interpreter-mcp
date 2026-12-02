@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shared synthetic fixture for ERMCP-43, ERMCP-44 and ERDSCAR-81; no customer data."""
+"""Generate the deterministic synthetic CSV and MCP replay shared by ERMCP-42, ERMCP-43 and ERMCP-44."""
 import argparse
 import base64
 import hashlib

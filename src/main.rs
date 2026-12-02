@@ -216,19 +216,54 @@ struct ExecutionError {
     traceback: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct RuntimeRequest {
     pub(crate) code: String,
     pub(crate) files: Vec<ValidatedFile>,
     pub(crate) timeout_ms: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ValidatedFile {
     pub(crate) path: String,
-    // Only the path enters request JSON; the host op transfers ownership of bytes.
     #[serde(skip)]
-    pub(crate) bytes: Vec<u8>,
+    data: FileData,
+}
+
+#[derive(Debug)]
+enum FileData {
+    Bytes(Vec<u8>),
+    #[cfg(unix)]
+    Encoded {
+        content: String,
+        len: usize,
+    },
+    #[cfg(unix)]
+    Mapped(memmap2::MmapMut),
+}
+
+impl Default for FileData {
+    fn default() -> Self {
+        Self::Bytes(Vec::new())
+    }
+}
+
+impl FileData {
+    fn validate(content: String) -> Result<(Self, usize), base64_simd::Error> {
+        let codec = base64_simd::STANDARD;
+        #[cfg(unix)]
+        {
+            let len = codec.decoded_length(content.as_bytes())?;
+            if len >= runtime::shared_input::MAPPED_FILE_MIN {
+                codec.check(content.as_bytes())?;
+                return Ok((Self::Encoded { content, len }, len));
+            }
+        }
+        let mut bytes = content.into_bytes();
+        let len = codec.decode_inplace(&mut bytes)?.len();
+        bytes.truncate(len);
+        Ok((Self::Bytes(bytes), len))
+    }
 }
 
 // Removing a queued request also runs when rmcp drops the handler future.
@@ -701,19 +736,18 @@ fn validate_request(request: RunPythonCodeRequest, limits: InputLimits) -> Resul
                 limits.max_file_bytes() / BYTES_PER_KB
             );
         }
-        let decoded = BASE64
-            .decode(file.content_base64.as_bytes())
+        let (data, len) = FileData::validate(file.content_base64)
             .with_context(|| format!("file {path} is not valid canonical Base64"))?;
-        if decoded.len() > limits.max_file_bytes() {
+        if len > limits.max_file_bytes() {
             bail!(
                 "input file {path} exceeds the per-file limit: {} decoded bytes > per-file allowance of {} decoded bytes (input_limits.max_file_kb = {} KB)",
-                decoded.len(),
+                len,
                 limits.max_file_bytes(),
                 limits.max_file_bytes() / BYTES_PER_KB
             );
         }
         total_bytes = total_bytes
-            .checked_add(decoded.len())
+            .checked_add(len)
             .ok_or_else(|| anyhow!("total file size overflowed"))?;
         if total_bytes > limits.max_total_file_bytes() {
             bail!(
@@ -723,10 +757,7 @@ fn validate_request(request: RunPythonCodeRequest, limits: InputLimits) -> Resul
             );
         }
 
-        files.push(ValidatedFile {
-            path,
-            bytes: decoded,
-        });
+        files.push(ValidatedFile { path, data });
     }
 
     Ok(RuntimeRequest {
@@ -849,6 +880,9 @@ async fn serve_until_shutdown(
 }
 
 fn main() -> Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--interpreter-worker")) {
+        return runtime::subprocess::worker_main();
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(tokio_workers::configured_worker_threads())
         .enable_all()
@@ -1715,7 +1749,7 @@ mod tests {
         };
         let validated = validate_request(input, default_limits()).unwrap();
         for (file, bytes) in validated.files.iter().zip(data) {
-            assert_eq!(file.bytes, bytes);
+            assert!(matches!(&file.data, FileData::Bytes(data) if data == bytes));
         }
         let json = serde_json::to_value(&validated).unwrap();
         assert_eq!(
