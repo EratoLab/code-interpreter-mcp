@@ -1,3 +1,7 @@
+#[cfg(unix)]
+pub(crate) mod shared_input;
+pub(crate) mod subprocess;
+
 use std::{
     borrow::Cow,
     cell::RefCell,
@@ -21,7 +25,7 @@ use deno_core::{
 };
 use deno_error::JsErrorBox;
 
-use crate::{RunPythonCodeOutput, RuntimeRequest};
+use crate::{FileData, RunPythonCodeOutput, RuntimeRequest};
 use code_interpreter_mcp::config::AppConfig;
 use code_interpreter_mcp::metrics as app_metrics;
 use serde::{Deserialize, Serialize};
@@ -360,9 +364,17 @@ impl WorkerQueue {
         Ok((id, receiver))
     }
 
+    #[cfg(test)]
     fn next(&self) -> Option<QueuedRequest> {
+        self.next_while(|| true)
+    }
+
+    fn next_while(&self, mut alive: impl FnMut() -> bool) -> Option<QueuedRequest> {
         let mut state = self.state.lock().expect("worker queue mutex poisoned");
         loop {
+            if !alive() {
+                return None;
+            }
             if let Some(request) = state.requests.pop_front() {
                 let cancelled =
                     request.cancelled.load(Ordering::Acquire) || request.response.is_closed();
@@ -378,7 +390,11 @@ impl WorkerQueue {
             if state.closed {
                 return None;
             }
-            state = self.ready.wait(state).expect("worker queue mutex poisoned");
+            state = self
+                .ready
+                .wait_timeout(state, Duration::from_secs(1))
+                .expect("worker queue mutex poisoned")
+                .0;
         }
     }
 
@@ -453,17 +469,37 @@ async fn op_fetch_url(
 }
 
 // Request-local buffers are consumed once and moved into V8 backing stores.
-struct InputFileBuffers(Vec<Option<Vec<u8>>>);
+struct InputFileBuffers(Vec<Option<FileData>>);
 
 #[op2]
-fn op_take_input_file(state: &mut OpState, index: u32) -> Result<Uint8Array, JsErrorBox> {
-    state
+fn op_take_input_file<'s, 'i>(
+    scope: &mut v8::PinScope<'s, 'i>,
+    state: &mut OpState,
+    index: u32,
+) -> Result<v8::Local<'s, v8::Uint8Array>, JsErrorBox> {
+    let buffer = state
         .borrow_mut::<InputFileBuffers>()
         .0
         .get_mut(index as usize)
         .and_then(Option::take)
-        .map(Into::into)
-        .ok_or_else(|| JsErrorBox::generic("Input file is unavailable or already consumed"))
+        .ok_or_else(|| JsErrorBox::generic("Input file is unavailable or already consumed"))?;
+    let backing = match buffer {
+        FileData::Bytes(bytes) if bytes.is_empty() => {
+            let buffer = v8::ArrayBuffer::new(scope, 0);
+            return Ok(v8::Uint8Array::new(scope, buffer, 0, 0).unwrap());
+        }
+        FileData::Bytes(bytes) => v8::ArrayBuffer::new_backing_store_from_vec(bytes),
+        #[cfg(unix)]
+        FileData::Encoded { .. } => {
+            return Err(JsErrorBox::generic("Input file has not been transferred"));
+        }
+        #[cfg(unix)]
+        FileData::Mapped(map) => v8::ArrayBuffer::new_backing_store_from_bytes(Box::new(map)),
+    };
+    let len = backing.byte_length();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &backing.make_shared());
+    v8::Uint8Array::new(scope, buffer, 0, len)
+        .ok_or_else(|| JsErrorBox::generic("Invalid input file length"))
 }
 
 #[op2]
@@ -539,50 +575,34 @@ impl PyodideRuntime {
 
     pub(crate) async fn new(config: &AppConfig) -> Result<Self> {
         config.validate_worker_settings()?;
-        Self::start(
-            config,
-            RuntimeConfig::new(config, reqwest::Client::builder)?,
-        )
-        .await
+        Self::spawn_pool(config, subprocess::settings(config)).await
     }
 
-    async fn start(config: &AppConfig, mut runtime_config: RuntimeConfig) -> Result<Self> {
-        ensure_assets(&runtime_config.asset_dir)?;
-        if !runtime_config.preinstall_packages.is_empty() {
-            runtime_config.package_layer = Some(Arc::new(
-                load_or_create_package_layer(runtime_config.clone()).await?,
-            ));
-        }
-
+    async fn spawn_pool(config: &AppConfig, settings: serde_json::Value) -> Result<Self> {
         let queue = Arc::new(WorkerQueue::new(config.workers.queue_capacity));
-        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel(config.workers.max_workers);
+        let mut pending = Vec::new();
         for worker_id in 0..config.workers.max_workers {
             let queue = queue.clone();
-            let worker_config = runtime_config.clone();
+            let settings = settings.clone();
             let prewarmed = worker_id < config.workers.prewarmed_workers;
-            let started = started_tx.clone();
+            let (started, status) = oneshot::channel();
             let worker_queue = queue.clone();
             if let Err(error) = std::thread::Builder::new()
                 .name(format!("pyodide-worker-{worker_id}"))
-                .spawn(move || worker_thread(worker_queue, worker_config, prewarmed, started))
+                .spawn(move || subprocess::supervise(worker_queue, &settings, prewarmed, started))
             {
                 queue.shutdown();
                 return Err(error).context("could not start worker thread");
             }
-        }
-        drop(started_tx);
-        for _ in 0..config.workers.max_workers {
-            let status = match started_rx.recv().await {
-                Some(status) => status,
-                None => {
-                    queue.shutdown();
-                    bail!("worker thread exited during startup");
-                }
-            };
-            if let Err(error) = status {
-                queue.shutdown();
-                return Err(anyhow::Error::msg(error));
+            // The first worker publishes the shared package cache before peers read it.
+            if worker_id == 0 && !config.preinstall_packages.is_empty() {
+                acknowledge_worker(status, &queue).await?;
+            } else {
+                pending.push(status);
             }
+        }
+        for status in pending {
+            acknowledge_worker(status, &queue).await?;
         }
 
         queue.health.accepting.store(true, Ordering::Release);
@@ -630,95 +650,17 @@ impl PyodideRuntime {
     }
 }
 
-fn worker_thread(
-    queue: Arc<WorkerQueue>,
-    config: RuntimeConfig,
-    prewarmed: bool,
-    started: tokio::sync::mpsc::Sender<Result<(), String>>,
-) {
-    let mut guard = WorkerGuard::new(queue.clone());
-    let runtime = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let _ = started.blocking_send(Err(format!("could not create worker runtime: {error}")));
-            return;
-        }
-    };
-    let mut prepared = if prewarmed {
-        match initialize_worker(&runtime, &config, &mut guard.1, "startup") {
-            Ok(isolate) => Some(isolate),
-            Err(error) => {
-                let _ = started.blocking_send(Err(format!("worker prewarm failed: {error:#}")));
-                return;
-            }
-        }
-    } else {
-        None
-    };
-    let _ = started.blocking_send(Ok(()));
-    drop(started);
-
-    loop {
-        guard.1.set("idle");
-        let Some(job) = queue.next() else {
-            break;
-        };
-        if job.cancelled.load(Ordering::Acquire) {
-            continue;
-        }
-        let result = match prepared.take() {
-            Some(isolate) => Ok(isolate),
-            None => initialize_worker(&runtime, &config, &mut guard.1, "on_demand"),
-        }
-        .and_then(|mut isolate| {
-            guard.1.set("executing");
-            let start = Instant::now();
-            let result = runtime.block_on(execute_python(
-                &mut isolate,
-                job.request,
-                job.cancelled.clone(),
-            ));
-            let outcome = match &result {
-                Ok(output) => output.outcome(),
-                Err(_) => "runtime_failure",
-            };
-            metrics::histogram!(app_metrics::EXECUTION, "outcome" => outcome)
-                .record(start.elapsed().as_secs_f64());
-            result
-        });
-        let output = match result {
-            Ok(output) => output,
-            Err(error) => termination_output(error),
-        };
-        let _ = job.response.send(output);
-
-        // The request isolate is discarded. Build a clean replacement before
-        // this worker becomes warm for its next request.
-        if prewarmed && !queue.stopping.load(Ordering::Acquire) {
-            match initialize_worker(&runtime, &config, &mut guard.1, "replenishment") {
-                Ok(isolate) => prepared = Some(isolate),
-                Err(error) => {
-                    eprintln!("Python worker could not replenish its warm isolate: {error:#}")
-                }
-            }
+async fn acknowledge_worker(
+    status: oneshot::Receiver<Result<(), String>>,
+    queue: &WorkerQueue,
+) -> Result<()> {
+    match status.await {
+        Ok(Ok(())) => Ok(()),
+        result => {
+            queue.shutdown();
+            bail!("worker startup failed: {result:?}");
         }
     }
-}
-
-fn initialize_worker(
-    runtime: &tokio::runtime::Runtime,
-    config: &RuntimeConfig,
-    state: &mut app_metrics::WorkerState,
-    phase: &'static str,
-) -> Result<JsRuntime> {
-    state.set("initializing");
-    let start = Instant::now();
-    let result = runtime.block_on(create_initialized_isolate(config, false));
-    metrics::histogram!(app_metrics::INIT, "phase" => phase, "outcome" => if result.is_ok() { "success" } else { "runtime_failure" }).record(start.elapsed().as_secs_f64());
-    result
 }
 
 fn create_runtime(config: &RuntimeConfig) -> Result<JsRuntime> {
@@ -744,6 +686,9 @@ fn create_runtime(config: &RuntimeConfig) -> Result<JsRuntime> {
         ..Default::default()
     })
     .context("could not initialize the embedded Deno runtime")?;
+    runtime
+        .v8_isolate()
+        .set_oom_error_handler(subprocess::fatal_oom);
     let termination = Termination {
         cause: Arc::new(AtomicUsize::new(0)),
         memory_limit_bytes: config.memory_limit_bytes,
@@ -942,7 +887,7 @@ async fn execute_python_inner(
     let buffers = request
         .files
         .iter_mut()
-        .map(|file| Some(std::mem::take(&mut file.bytes)))
+        .map(|file| Some(std::mem::take(&mut file.data)))
         .collect();
     runtime
         .op_state()
@@ -1012,7 +957,9 @@ async fn load_or_create_package_layer(config: RuntimeConfig) -> Result<PackageLa
             config.package_cache_dir.display()
         )
     })?;
-    let temporary_path = config.package_cache_dir.join("package-layer.json.tmp");
+    let temporary_path = config
+        .package_cache_dir
+        .join(format!("package-layer.{}.tmp", std::process::id()));
     let serialized = serde_json::to_vec(&layer).context("could not serialize package layer")?;
     fs::write(&temporary_path, serialized)
         .with_context(|| format!("could not write package cache {}", temporary_path.display()))?;
@@ -1302,7 +1249,7 @@ async fn fetch_network_url(policy: &DownloadPolicy, url: Url) -> Result<Arc<Down
 mod tests {
     use super::*;
 
-    mod https_fixture;
+    pub(super) mod https_fixture;
     mod package_policy;
 
     fn pressure_config(memory_limit_mb: usize) -> RuntimeConfig {
@@ -1482,6 +1429,23 @@ while True:
             panic!("unguarded Python allocation did not abort: {output:?}");
         }
 
+        // Exercise V8's fatal path inside a supervised child. A successful call
+        // on this single-slot pool then requires a newly started process.
+        let config: AppConfig =
+            toml::from_str("[workers]\nmax_workers=1\nprewarmed_workers=1").unwrap();
+        let mut settings = subprocess::settings(&config);
+        settings["test_fatal_pressure"] = true.into();
+        let runtime = PyodideRuntime::spawn_pool(&config, settings).await.unwrap();
+        let failed = run(&runtime, PYTHON_HEAP_PRESSURE).await;
+        assert_eq!(
+            failed.error.as_ref().unwrap().kind,
+            "memory_limit",
+            "{failed:?}"
+        );
+        assert!(failed.error.unwrap().message.contains("exhausted memory"));
+        assert_eq!(run(&runtime, "print(42)").await.stdout, "42\n");
+        runtime.shutdown();
+
         // Both on-demand creation and warm replacement must remain usable.
         for prewarmed in [0, 1] {
             let config: AppConfig = toml::from_str(&format!(
@@ -1522,10 +1486,10 @@ while True:
                 "#,
                     )
                     .unwrap();
-                runtime
-                    .op_state()
-                    .borrow_mut()
-                    .put(InputFileBuffers(vec![Some(vec![0, 255]), Some(vec![])]));
+                runtime.op_state().borrow_mut().put(InputFileBuffers(vec![
+                    Some(FileData::Bytes(vec![0, 255])),
+                    Some(FileData::Bytes(vec![])),
+                ]));
                 runtime.execute_script("<test_input_buffers>", r#"
                     const bytes = __takeInputFile(0);
                     if (bytes.length !== 2 || bytes[0] !== 0 || bytes[1] !== 255) throw Error('bytes');
@@ -1728,6 +1692,35 @@ while True:
     }
 
     #[tokio::test]
+    #[ignore = "requires npm assets and the pinned micropip wheel"]
+    async fn cancellation_replaces_running_worker() {
+        let config: AppConfig =
+            toml::from_str("[workers]\nmax_workers=1\nprewarmed_workers=1").unwrap();
+        let runtime = PyodideRuntime::new(&config).await.unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (id, reply) = runtime
+            .submit(
+                RuntimeRequest {
+                    code: "while True: pass".into(),
+                    files: Vec::new(),
+                    timeout_ms: 120_000,
+                },
+                cancelled.clone(),
+            )
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.queue_position(id).is_some() {
+                tokio::task::yield_now().await;
+            }
+            cancelled.store(true, Ordering::Release);
+            assert_eq!(reply.await.unwrap().outcome(), "cancelled");
+        })
+        .await
+        .unwrap();
+        assert_eq!(run(&runtime, "print(42)").await.stdout, "42\n");
+    }
+
+    #[tokio::test]
     #[ignore = "requires npm ci and HTTPS package downloads"]
     async fn input_buffers_mount_and_are_isolated() {
         let config: AppConfig = toml::from_str("").unwrap();
@@ -1737,13 +1730,18 @@ while True:
 assert Path('nested/binary.bin').read_bytes() == bytes(range(256))
 assert Path('unicode.txt').read_text() == 'Grüße 🦀'
 assert Path('empty').read_bytes() == b''
+assert Path('first.bin').read_bytes() == b'x' * 262145
+assert Path('second.bin').read_bytes() == b'y' * 262146
+Path('first.bin').write_bytes(b'replaced')
 Path('nested/binary.bin').write_bytes(b'changed')
 print('mounted')"#
                 .into(),
             files: [
                 ("nested/binary.bin", (0..=255).collect::<Vec<u8>>()),
                 ("unicode.txt", "Grüße 🦀".as_bytes().to_vec()),
+                ("first.bin", vec![b'x'; 262145]),
                 ("empty", vec![]),
+                ("second.bin", vec![b'y'; 262146]),
             ]
             .into_iter()
             .map(|(path, bytes)| crate::InputFile {

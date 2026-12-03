@@ -287,10 +287,11 @@ async fn package_policy_in_fresh_sandboxes() {
     .unwrap();
     config.preinstall_packages = vec![wheel.clone()];
     config.package_cache_dir = Some(cache_dir.clone());
-    let runtime = PyodideRuntime::start(
-        &config,
-        RuntimeConfig::new(&config, || fixture.client_builder()).unwrap(),
-    )
+    let runtime = PyodideRuntime::spawn_pool(&config, {
+        let mut settings = subprocess::settings(&config);
+        settings["fixture_addr"] = serde_json::json!(fixture.addr);
+        settings
+    })
     .await
     .unwrap();
 
@@ -369,10 +370,11 @@ async fn package_policy_in_fresh_sandboxes() {
 
     config.runtime_package_installation = true;
     config.preinstall_packages.clear();
-    let runtime = PyodideRuntime::start(
-        &config,
-        RuntimeConfig::new(&config, || fixture.client_builder()).unwrap(),
-    )
+    let runtime = PyodideRuntime::spawn_pool(&config, {
+        let mut settings = subprocess::settings(&config);
+        settings["fixture_addr"] = serde_json::json!(fixture.addr);
+        settings
+    })
     .await
     .unwrap();
     let code = format!(
@@ -394,10 +396,11 @@ async fn package_policy_in_fresh_sandboxes() {
     runtime.shutdown();
 
     config.preinstall_packages = vec![fixture.url("general.test", &format!("/{WHEEL}"))];
-    let error = PyodideRuntime::start(
-        &config,
-        RuntimeConfig::new(&config, || fixture.client_builder()).unwrap(),
-    )
+    let error = PyodideRuntime::spawn_pool(&config, {
+        let mut settings = subprocess::settings(&config);
+        settings["fixture_addr"] = serde_json::json!(fixture.addr);
+        settings
+    })
     .await
     .err()
     .expect("startup must reject a package on a general-only host");

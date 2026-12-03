@@ -16,10 +16,10 @@ continue to use the Streamable HTTP session lifecycle.
 MCP client
     │ Streamable HTTP at /mcp
     ▼
-Rust + rmcp
-    │ validated code, limits, Base64 files
+Rust + rmcp listener and FIFO queue
+    │ supervised subprocess IPC
     ▼
-fresh deno_core / V8 isolate
+Python worker process with a fresh deno_core / V8 isolate
     │ minimal Web APIs + capability-checked Rust fetch/random ops
     ▼
 Pyodide Wasm + Emscripten MEMFS (/workspace)
@@ -326,8 +326,8 @@ Probe routes accept Pod-IP Host headers. Host verification remains enforced on
   queue, fails liveness.
 - `/readyz` additionally requires the pool to accept submissions and have at
   least one live worker. Busy workers count as alive. Partial worker loss leaves
-  the pool ready while surviving workers remain operational; workers are not
-  automatically restarted.
+  the pool ready while surviving workers remain operational. The supervisor replaces
+  a crashed subprocess and retires its slot after three failed replacement starts.
 
 Probes only read shared atomics. They do not lock the execution queue, run Python,
 enqueue work, or access package registries. Queue saturation, individual script
@@ -338,7 +338,7 @@ The listener is bound only after asset checks, configured package preparation,
 and worker startup acknowledgements complete. Connection failures during startup
 are expected; failed initialization does not expose a ready server. Configure
 `workers.prewarmed_workers >= 1` for readiness to imply that Python initialized
-successfully. With `prewarmed_workers = 0`, startup confirms worker thread creation
+successfully. With `prewarmed_workers = 0`, startup confirms worker process creation
 and asset presence, but does not initialize Pyodide. These probes do not detect
 live workers stuck inside initialization.
 
@@ -403,6 +403,30 @@ micropip wheel, run
 The test runs in a child process with a 180-second deadline and checks recovery
 with both cold and prewarmed workers. The shared CSV fixture and replay scripts
 remain available for testing large file inputs.
+
+The MCP listener and execution queue live in the parent process. Each worker
+runs package initialization and Python in a separate subprocess. A fatal V8
+out-of-memory exit returns a memory error for the active call. Other unexpected
+exits return a runtime error. The supervisor completes the interrupted call once
+and dispatches queued work to available workers.
+The parent decodes Base64 once. On Unix, each worker inherits its own anonymous
+backing file. For inputs of 256 KiB or more the parent writes the bytes there,
+and V8 takes ownership of a mapping of that range. Smaller inputs, and inputs on
+other platforms, use binary pipe frames. Output file contents are framed
+separately from response metadata. The parent caps that metadata, including
+tracebacks, at 16 MiB. A worker can reuse its input backing store up to the
+configured aggregate file limit across successive calls.
+
+To exercise worker loss and queued-call recovery over HTTP on Unix, run
+`python3 scripts/test-worker-supervision.py target/release/code-interpreter-mcp`
+after building the release binary and installing the pinned Pyodide assets
+and micropip wheel. To measure large-file latency, generate the fixture with
+`python3 scripts/generate-heap-fixture.py /tmp/heap-fixture`. With a warmed
+server allowing at least 31,209 KiB per file and in total, run
+`python3 scripts/replay-heap-fixture.py /tmp/heap-fixture/request.json --read-only --samples 10 --settle 3`
+against both builds. The timer covers the MCP tool call, including mounting and
+reading the entire CSV. Check worker initialization has finished between calls
+when comparing warm latency.
 
 Prewarmed workers initialize V8, Pyodide, and configured preinstalled packages
 before accepting work. Each execution still gets a fresh isolate. The worker
@@ -668,7 +692,7 @@ histograms use those boundaries plus `300, 600`. All include the implicit `+Inf`
 bucket. Buckets control histogram resolution, not recorded duration precision.
 
 The same switch enables a five-second `tokio-metrics` reporter for the **main Tokio
-runtime**, not the dedicated Python worker threads (covered by `workers` and the
+runtime**, not the dedicated Python worker processes (covered by `workers` and the
 execution/init metrics). Stable-runtime gauges are `tokio_workers_count`,
 `tokio_live_tasks_count`, `tokio_global_queue_depth`, `tokio_total_park_count`,
 `tokio_min_park_count`, `tokio_max_park_count`, `tokio_total_busy_duration_seconds`,

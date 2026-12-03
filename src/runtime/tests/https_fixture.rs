@@ -26,7 +26,7 @@ const HOSTS: &[&str] = &[
 ];
 
 pub(super) struct HttpsFixture {
-    addr: SocketAddr,
+    pub(super) addr: SocketAddr,
     task: JoinHandle<()>,
 }
 
@@ -59,15 +59,19 @@ impl HttpsFixture {
     }
 
     pub(super) fn client_builder(&self) -> reqwest::ClientBuilder {
-        let certificate = reqwest::Certificate::from_pem(TLS_FIXTURE).unwrap();
-        let mut builder = reqwest::Client::builder()
-            .no_proxy()
-            .add_root_certificate(certificate);
-        for host in HOSTS {
-            builder = builder.resolve(host, self.addr);
-        }
-        builder
+        client_for(self.addr)
     }
+}
+
+pub(in crate::runtime) fn client_for(addr: SocketAddr) -> reqwest::ClientBuilder {
+    let certificate = reqwest::Certificate::from_pem(TLS_FIXTURE).unwrap();
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .add_root_certificate(certificate);
+    for host in HOSTS {
+        builder = builder.resolve(host, addr);
+    }
+    builder
 }
 
 impl Drop for HttpsFixture {

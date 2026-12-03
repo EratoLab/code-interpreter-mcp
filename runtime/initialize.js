@@ -43,7 +43,7 @@ globalThis.__pyodideInitialization = (async () => {
       }
       await restorePackageFiles(pyodide.FS, purelib, layer.files);
       log(`copied ${layer.files.length} cached package files into the sandbox`);
-    } else {
+    } else if (packages.length > 0) {
       const micropip = pyodide.pyimport("micropip");
       try {
         // Resolve the complete list together so version constraints are respected.
@@ -54,17 +54,20 @@ globalThis.__pyodideInitialization = (async () => {
       } finally {
         micropip.destroy();
       }
+    } else if (policy.runtime_package_installation) {
+      // Keep the installer warm without resolving an empty package list.
+      pyodide.pyimport("micropip").destroy();
     }
 
     if (!policy.runtime_package_installation) {
       // Replace the on-disk installer as well as loaded modules: importing or
       // reloading micropip must never restore the original installation API.
       pyodide.runPython(`
-import micropip as _micropip
+import importlib.util as _import_util
 import pathlib as _pathlib
 import shutil as _shutil
 import sys as _sys
-_micropip_dir = _pathlib.Path(_micropip.__file__).parent
+_micropip_dir = _pathlib.Path(_import_util.find_spec("micropip").origin).parent
 _shutil.rmtree(_micropip_dir)
 _micropip_dir.mkdir()
 (_micropip_dir / "__init__.py").write_text(
@@ -74,7 +77,7 @@ _micropip_dir.mkdir()
 for _name in list(_sys.modules):
     if _name == "micropip" or _name.startswith("micropip."):
         del _sys.modules[_name]
-del _micropip, _pathlib, _shutil, _sys, _micropip_dir, _name
+del _import_util, _pathlib, _shutil, _sys, _micropip_dir, _name
 `);
       const disabled = () => {
         throw new Error("Runtime package installation is disabled");
