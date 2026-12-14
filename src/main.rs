@@ -374,7 +374,8 @@ impl CodeInterpreterMcpServer {
 
     // Every tool is read-only, non-destructive and idempotent: each Python run
     // starts in a fresh sandbox that keeps no state between calls, and the
-    // catalog tools only read configuration. A host can therefore run them
+    // snippet and master-file tools only read the configured catalog and
+    // master files. A host can therefore run them
     // without asking first. Only run_python_code can reach the network; its
     // openWorldHint follows the configured hosts (configured_tool_router).
     #[tool(

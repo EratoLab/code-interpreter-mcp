@@ -201,7 +201,8 @@ disabled.
 
 Every tool in `tools/list` declares `readOnlyHint: true`,
 `destructiveHint: false` and `idempotentHint: true`: each run starts in a fresh
-sandbox that keeps no state, and the catalog tools only read configuration.
+sandbox that keeps no state, and the snippet and master-file tools only read
+the configured catalog and master files.
 Clients that gate tool calls on these hints can run the tools without asking
 first. `run_python_code` declares `openWorldHint: true` only when Python can
 reach a host: a non-empty `allowed_hosts`, or runtime package installation with
