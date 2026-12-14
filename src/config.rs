@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
 };
@@ -237,6 +237,15 @@ fn default_runtime_package_installation() -> bool {
     true
 }
 
+/// Trimmed and lowercased, without blank entries.
+fn normalize_hosts(hosts: &[String]) -> HashSet<String> {
+    hosts
+        .iter()
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| !host.is_empty())
+        .collect()
+}
+
 fn default_runtime_package_installation_allowed_hosts() -> Vec<String> {
     ["cdn.jsdelivr.net", "pypi.org", "files.pythonhosted.org"]
         .map(str::to_owned)
@@ -353,6 +362,22 @@ impl AppConfig {
         self.package_cache_dir
             .clone()
             .unwrap_or_else(|| PathBuf::from(".code-interpreter-mcp-package-cache"))
+    }
+
+    /// Hosts that package initialization may download from.
+    pub fn package_download_hosts(&self) -> HashSet<String> {
+        normalize_hosts(&self.runtime_package_installation_allowed_hosts)
+    }
+
+    /// Hosts that Python run by `run_python_code` may download from:
+    /// `allowed_hosts`, plus the package hosts while runtime package
+    /// installation is on. Empty means user code cannot reach the network.
+    pub fn user_download_hosts(&self) -> HashSet<String> {
+        let mut hosts = normalize_hosts(&self.allowed_hosts);
+        if self.runtime_package_installation {
+            hosts.extend(self.package_download_hosts());
+        }
+        hosts
     }
 
     pub fn validate_worker_settings(&self) -> Result<()> {

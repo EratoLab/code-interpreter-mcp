@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Tools declare MCP annotations: read-only, not destructive and idempotent.
+  `run_python_code` is open-world only when Python can reach a configured host;
+  the other tools are closed-world. Clients that ask before unannotated or
+  destructive tools no longer need to ask for these.
 - Python can download files from HTTPS hosts in `allowed_hosts` while runtime
   package installation is disabled. The general download allowlist now
   defaults to empty. Every redirect must also pass the active allowlist.

@@ -196,14 +196,12 @@ impl RuntimeConfig {
         config: &AppConfig,
         client_builder: impl Fn() -> reqwest::ClientBuilder,
     ) -> Result<Self> {
-        let package_hosts = normalize_hosts(&config.runtime_package_installation_allowed_hosts);
-        let mut user_hosts = normalize_hosts(&config.allowed_hosts);
-        if config.runtime_package_installation {
-            user_hosts.extend(package_hosts.iter().cloned());
-        }
-
-        let initialization_downloads =
-            Arc::new(DownloadPolicy::new(package_hosts, client_builder())?);
+        // run_python_code's openWorldHint reads the same user host set.
+        let user_hosts = config.user_download_hosts();
+        let initialization_downloads = Arc::new(DownloadPolicy::new(
+            config.package_download_hosts(),
+            client_builder(),
+        )?);
         let user_downloads = if user_hosts == *initialization_downloads.allowed_hosts {
             initialization_downloads.clone()
         } else {
@@ -223,14 +221,6 @@ impl RuntimeConfig {
             package_layer: None,
         })
     }
-}
-
-fn normalize_hosts(hosts: &[String]) -> HashSet<String> {
-    hosts
-        .iter()
-        .map(|host| host.trim().to_ascii_lowercase())
-        .filter(|host| !host.is_empty())
-        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
