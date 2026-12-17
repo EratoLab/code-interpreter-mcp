@@ -197,6 +197,18 @@ to the corresponding package-host setting. Entries left in the general list
 permit downloads during user execution even when runtime installation is
 disabled.
 
+### Tool annotations
+
+Every tool in `tools/list` declares `readOnlyHint: true`,
+`destructiveHint: false` and `idempotentHint: true`: each run starts in a fresh
+sandbox that keeps no state, and the snippet and master-file tools only read
+the configured catalog and master files.
+Clients that gate tool calls on these hints can run the tools without asking
+first. `run_python_code` declares `openWorldHint: true` only when Python can
+reach a host: a non-empty `allowed_hosts`, or runtime package installation with
+a non-empty `runtime_package_installation_allowed_hosts`. The other tools
+always declare `openWorldHint: false`.
+
 ### Configured code snippets
 
 The server can expose configured Python snippets through `list_code_snippets`

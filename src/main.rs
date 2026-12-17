@@ -44,6 +44,8 @@ mod runtime;
 mod snippet_discovery_tests;
 mod snippet_tags;
 mod tokio_workers;
+#[cfg(test)]
+mod tool_annotations_tests;
 use code_interpreter_mcp::config::{AppConfig, CodeSnippet, CodeSnippetsConfig, MasterFile};
 use code_interpreter_mcp::input_limits::{
     BYTES_PER_KB, InputLimits, MAX_CODE_BYTES, MAX_FILES, validate_relative_path,
@@ -346,12 +348,19 @@ impl CodeInterpreterMcpServer {
         snippets: &BTreeMap<String, CodeSnippet>,
     ) -> ToolRouter<Self> {
         let mut tool_router = Self::tool_router();
-        tool_router
+        let run_python_code = &mut tool_router
             .map
             .get_mut("run_python_code")
             .expect("run_python_code route is registered")
-            .attr
-            .description = Some(run_python_code_description(config, snippets).into());
+            .attr;
+        run_python_code.description = Some(run_python_code_description(config, snippets).into());
+        // Python reaches the network only through the user download
+        // allowlist, which the runtime builds from the same host set.
+        run_python_code
+            .annotations
+            .as_mut()
+            .expect("run_python_code declares annotations")
+            .open_world_hint = Some(!config.user_download_hosts().is_empty());
         if !config.code_snippets.enabled {
             tool_router.disable_route("list_code_snippets");
             tool_router.disable_route("get_code_snippet");
@@ -363,7 +372,16 @@ impl CodeInterpreterMcpServer {
         tool_router
     }
 
-    #[tool(description = RUN_PYTHON_CODE_DESCRIPTION)]
+    // Every tool is read-only, non-destructive and idempotent: each Python run
+    // starts in a fresh sandbox that keeps no state between calls, and the
+    // snippet and master-file tools only read the configured catalog and
+    // master files. A host can therefore run them
+    // without asking first. Only run_python_code can reach the network; its
+    // openWorldHint follows the configured hosts (configured_tool_router).
+    #[tool(
+        description = RUN_PYTHON_CODE_DESCRIPTION,
+        annotations(read_only_hint = true, destructive_hint = false, idempotent_hint = true)
+    )]
     async fn run_python_code(
         &self,
         Parameters(request): Parameters<RunPythonCodeRequest>,
@@ -437,7 +455,13 @@ impl CodeInterpreterMcpServer {
     }
 
     #[tool(
-        description = "Before the first Python run for a new file, document or analysis task, set search to a short format and operation phrase such as 'DOCX convert to PDF'. Returns snippet IDs, titles, descriptions, tags and required Python packages. Search ranks partial query matches in titles and descriptions without returning the code. Depending on search.min_hits, weak or unrelated fallback results may be included; check their descriptions before use."
+        description = "Before the first Python run for a new file, document or analysis task, set search to a short format and operation phrase such as 'DOCX convert to PDF'. Returns snippet IDs, titles, descriptions, tags and required Python packages. Search ranks partial query matches in titles and descriptions without returning the code. Depending on search.min_hits, weak or unrelated fallback results may be included; check their descriptions before use.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn list_code_snippets(
         &self,
@@ -463,7 +487,13 @@ impl CodeInterpreterMcpServer {
     }
 
     #[tool(
-        description = "Return the full metadata and Python source for a configured code snippet by its ID."
+        description = "Return the full metadata and Python source for a configured code snippet by its ID.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     fn get_code_snippet(
         &self,
@@ -485,7 +515,15 @@ impl CodeInterpreterMcpServer {
         Json(GetCodeSnippetOutput { snippet })
     }
 
-    #[tool(description = "List available master files by ID, title, description, and tags.")]
+    #[tool(
+        description = "List available master files by ID, title, description, and tags.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
     fn list_master_file(
         &self,
         Parameters(_): Parameters<ListMasterFileRequest>,
@@ -501,7 +539,13 @@ impl CodeInterpreterMcpServer {
     }
 
     #[tool(
-        description = "Retrieve one master file by its catalog ID, with its metadata and usage instructions. Pass the returned file to run_python_code as a workspace input."
+        description = "Retrieve one master file by its catalog ID, with its metadata and usage instructions. Pass the returned file to run_python_code as a workspace input.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_master_file(
         &self,
