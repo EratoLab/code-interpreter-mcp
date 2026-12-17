@@ -244,6 +244,26 @@ Both snippet tools are enabled by default and can be hidden with
 when its ID is listed or it has at least one listed tag. Excluded IDs take
 precedence. `required_python_packages` and `tags` default to empty lists.
 
+When at least one snippet is visible, the `run_python_code` description
+recommends searching before the first run for a new file, document or analysis
+task. For example, pass `search = "DOCX convert to PDF"` to `list_code_snippets`,
+check the descriptions and retrieve a suitable match by ID. Reuse earlier
+results for the same task and skip lookup for simple calculations.
+
+The description also lists up to 100 existing tags from visible snippets,
+including provider and routing tags. Tags summarize coverage. Search still
+matches titles and descriptions. For display only, the server trims whitespace,
+groups tags by lowercase spelling and keeps the lexicographically smallest
+trimmed spelling. Tags appear in descending order of distinct snippet count,
+with ties sorted by lowercase name. Each snippet counts once per tag.
+
+Empty tags, tags containing control characters after trimming and tags over
+128 UTF-8 bytes are skipped. The whole tag paragraph fits in 2 KiB of UTF-8,
+including the Markdown heading, separators and a `+N more` count of remaining eligible tags. Only
+whole tags appear. If no tags qualify, the description keeps the guidance and
+omits the list. Neither addition appears when snippets are disabled or none
+are visible.
+
 ### Configured master files
 
 Enable `[master_files]` to offer presentation masters and other document

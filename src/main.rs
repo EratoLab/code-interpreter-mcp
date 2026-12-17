@@ -40,8 +40,11 @@ mod master_files_tests;
 #[cfg(test)]
 mod mcp_test_server;
 mod runtime;
+#[cfg(test)]
+mod snippet_discovery_tests;
+mod snippet_tags;
 mod tokio_workers;
-use code_interpreter_mcp::config::{AppConfig, CodeSnippetsConfig, MasterFile};
+use code_interpreter_mcp::config::{AppConfig, CodeSnippet, CodeSnippetsConfig, MasterFile};
 use code_interpreter_mcp::input_limits::{
     BYTES_PER_KB, InputLimits, MAX_CODE_BYTES, MAX_FILES, validate_relative_path,
 };
@@ -51,10 +54,22 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const RUN_PYTHON_CODE_DESCRIPTION: &str = "Run Python code in a fresh Pyodide WebAssembly environment using a bounded worker queue. Queued calls may send MCP progress updates when the client supplies a progress token. Supports top-level await and Base64-encoded input files mounted below /workspace. Returns captured stdout, stderr, the final expression, Base64-encoded files created by the script, and a structured error when execution fails.";
 
-fn run_python_code_description(config: &AppConfig) -> String {
-    let mut description = RUN_PYTHON_CODE_DESCRIPTION.to_owned();
+const SNIPPET_GUIDANCE: &str = "Before the first Python run for a new file-processing, document-generation or data-analysis task, call list_code_snippets with a short search describing the format and operation. Check the returned descriptions. If a snippet fits, call get_code_snippet with its returned ID and adapt the code. If nothing fits, proceed directly. Reuse earlier results for the same task and skip lookup for simple calculations.";
+
+fn run_python_code_description(
+    config: &AppConfig,
+    snippets: &BTreeMap<String, CodeSnippet>,
+) -> String {
+    let mut description = format!("# Overview\n\n{RUN_PYTHON_CODE_DESCRIPTION}");
     if config.runtime_package_installation {
         description.push_str(" Supports micropip.install() for compatible Python wheels.");
+    }
+    if !snippets.is_empty() {
+        description.push_str("\n\n# Usage\n\n");
+        description.push_str(SNIPPET_GUIDANCE);
+        description.push_str(&snippet_tags::paragraph(
+            snippets.values().map(|snippet| snippet.tags.as_slice()),
+        ));
     }
     let packages: Vec<_> = config
         .preinstall_packages
@@ -62,7 +77,7 @@ fn run_python_code_description(config: &AppConfig) -> String {
         .filter_map(|requirement| package_name(requirement))
         .collect();
     if !packages.is_empty() {
-        description.push_str(" Pre-installed libraries: ");
+        description.push_str("\n\n# Pre-installed libraries\n\n");
         description.push_str(&packages.join(", "));
         description.push('.');
     }
@@ -292,7 +307,7 @@ impl Drop for PendingExecution<'_> {
 #[derive(Clone)]
 struct CodeInterpreterMcpServer {
     runtime: PyodideRuntime,
-    code_snippets: CodeSnippetsConfig,
+    code_snippets: Arc<BTreeMap<String, CodeSnippet>>,
     master_files: Arc<BTreeMap<String, MasterFile>>,
     search_min_hits: usize,
     input_limits: InputLimits,
@@ -303,37 +318,40 @@ struct CodeInterpreterMcpServer {
 impl CodeInterpreterMcpServer {
     async fn new(config: &AppConfig) -> Result<Self> {
         let input_limits = config.input_limits.validate()?;
-        let code_snippets = CodeSnippetsConfig {
-            enabled: config.code_snippets.enabled,
-            snippets: config
-                .code_snippets
-                .snippets
-                .iter()
-                .filter(|(id, _)| snippet_is_included(id, &config.code_snippets))
-                .map(|(id, snippet)| (id.clone(), snippet.clone()))
-                .collect(),
-            include_snippet_ids: Vec::new(),
-            include_snippet_tags: Vec::new(),
-            exclude_snippet_ids: Vec::new(),
-        };
-        Ok(Self {
-            runtime: PyodideRuntime::new(config).await?,
-            code_snippets,
+        Ok(Self::with_runtime(
+            config,
+            PyodideRuntime::new(config).await?,
+            input_limits,
+        ))
+    }
+
+    fn with_runtime(
+        config: &AppConfig,
+        runtime: PyodideRuntime,
+        input_limits: InputLimits,
+    ) -> Self {
+        let code_snippets = visible_snippets(&config.code_snippets);
+        Self {
+            runtime,
+            tool_router: Self::configured_tool_router(config, &code_snippets),
+            code_snippets: Arc::new(code_snippets),
             master_files: Arc::new(config.master_files.visible_files()),
             search_min_hits: config.search.min_hits,
             input_limits,
-            tool_router: Self::configured_tool_router(config),
-        })
+        }
     }
 
-    fn configured_tool_router(config: &AppConfig) -> ToolRouter<Self> {
+    fn configured_tool_router(
+        config: &AppConfig,
+        snippets: &BTreeMap<String, CodeSnippet>,
+    ) -> ToolRouter<Self> {
         let mut tool_router = Self::tool_router();
         tool_router
             .map
             .get_mut("run_python_code")
             .expect("run_python_code route is registered")
             .attr
-            .description = Some(run_python_code_description(config).into());
+            .description = Some(run_python_code_description(config, snippets).into());
         if !config.code_snippets.enabled {
             tool_router.disable_route("list_code_snippets");
             tool_router.disable_route("get_code_snippet");
@@ -419,7 +437,7 @@ impl CodeInterpreterMcpServer {
     }
 
     #[tool(
-        description = "List configured code snippets by ID, title, description, tags, and required Python packages. Search ranks partial query matches in titles and descriptions without returning the code. Depending on search.min_hits, weak or unrelated fallback results may be included; check their descriptions before use."
+        description = "Before the first Python run for a new file, document or analysis task, set search to a short format and operation phrase such as 'DOCX convert to PDF'. Returns snippet IDs, titles, descriptions, tags and required Python packages. Search ranks partial query matches in titles and descriptions without returning the code. Depending on search.min_hits, weak or unrelated fallback results may be included; check their descriptions before use."
     )]
     fn list_code_snippets(
         &self,
@@ -428,7 +446,7 @@ impl CodeInterpreterMcpServer {
         let mut call = app_metrics::ToolCall::new("list_code_snippets");
         call.finish("success");
         let snippets = code_interpreter_mcp::snippet_search::search_snippets(
-            &self.code_snippets.snippets,
+            &self.code_snippets,
             request.search.as_deref(),
             self.search_min_hits,
         )
@@ -453,18 +471,17 @@ impl CodeInterpreterMcpServer {
     ) -> Json<GetCodeSnippetOutput> {
         let mut call = app_metrics::ToolCall::new("get_code_snippet");
         call.finish("success");
-        let snippet =
-            self.code_snippets
-                .snippets
-                .get(&request.id)
-                .map(|snippet| CodeSnippetDetails {
-                    id: request.id,
-                    title: snippet.title.clone(),
-                    description: snippet.description.clone(),
-                    required_python_packages: snippet.required_python_packages.clone(),
-                    tags: snippet.tags.clone(),
-                    code_snippet: snippet.code_snippet.clone(),
-                });
+        let snippet = self
+            .code_snippets
+            .get(&request.id)
+            .map(|snippet| CodeSnippetDetails {
+                id: request.id,
+                title: snippet.title.clone(),
+                description: snippet.description.clone(),
+                required_python_packages: snippet.required_python_packages.clone(),
+                tags: snippet.tags.clone(),
+                code_snippet: snippet.code_snippet.clone(),
+            });
         Json(GetCodeSnippetOutput { snippet })
     }
 
@@ -559,7 +576,7 @@ impl ServerHandler for CodeInterpreterMcpServer {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ListCodeSnippetsRequest {
-    /// Optional case-insensitive keywords over titles and descriptions. Partial matches are ranked by relevance; not every word needs to match.
+    /// Optional case-insensitive keywords over titles and descriptions, e.g. "DOCX convert to PDF". Partial matches are ranked by relevance; not every word needs to match.
     search: Option<String>,
 }
 
@@ -690,6 +707,18 @@ fn read_master_file(file: &MasterFile, limit: usize) -> Result<OutputFile, &'sta
         content_base64: BASE64.encode(bytes),
         mime_type: mime_type.to_owned(),
     })
+}
+
+fn visible_snippets(config: &CodeSnippetsConfig) -> BTreeMap<String, CodeSnippet> {
+    if !config.enabled {
+        return BTreeMap::new();
+    }
+    config
+        .snippets
+        .iter()
+        .filter(|(id, _)| snippet_is_included(id, config))
+        .map(|(id, snippet)| (id.clone(), snippet.clone()))
+        .collect()
 }
 
 fn snippet_is_included(id: &str, config: &CodeSnippetsConfig) -> bool {
@@ -996,14 +1025,11 @@ mod tests {
 
     fn test_server(runtime: PyodideRuntime) -> (AppConfig, CodeInterpreterMcpServer) {
         let config: AppConfig = toml::from_str("").unwrap();
-        let server = CodeInterpreterMcpServer {
+        let server = CodeInterpreterMcpServer::with_runtime(
+            &config,
             runtime,
-            code_snippets: config.code_snippets.clone(),
-            master_files: Arc::new(config.master_files.visible_files()),
-            search_min_hits: config.search.min_hits,
-            input_limits: config.input_limits.validate().unwrap(),
-            tool_router: CodeInterpreterMcpServer::configured_tool_router(&config),
-        };
+            config.input_limits.validate().unwrap(),
+        );
         (config, server)
     }
 
@@ -1449,11 +1475,12 @@ mod tests {
                 config.preinstall_packages = packages.iter().map(|s| (*s).to_owned()).collect();
                 // tools/list uses this router's list_all(), including its
                 // configured metadata rather than the static tool annotation.
-                let tool = CodeInterpreterMcpServer::configured_tool_router(&config)
-                    .list_all()
-                    .into_iter()
-                    .find(|tool| tool.name == "run_python_code")
-                    .unwrap();
+                let tool =
+                    CodeInterpreterMcpServer::configured_tool_router(&config, &BTreeMap::new())
+                        .list_all()
+                        .into_iter()
+                        .find(|tool| tool.name == "run_python_code")
+                        .unwrap();
                 let description = tool.description.unwrap();
                 assert!(description.contains("Pyodide WebAssembly"));
                 assert_eq!(
@@ -1461,13 +1488,14 @@ mod tests {
                     installation_enabled
                 );
                 if packages.is_empty() {
-                    assert!(!description.contains("Pre-installed libraries:"));
+                    assert!(!description.contains("# Pre-installed libraries"));
                     assert!(!description.contains("pandas"));
                     assert!(!description.contains("other Pyodide packages"));
                 } else {
                     assert!(
-                        description
-                            .ends_with("Pre-installed libraries: numpy, snowballstemmer, pandas.")
+                        description.ends_with(
+                            "# Pre-installed libraries\n\nnumpy, snowballstemmer, pandas."
+                        )
                     );
                     assert!(!description.contains("3.0.1"));
                     assert!(!description.contains(">=2"));

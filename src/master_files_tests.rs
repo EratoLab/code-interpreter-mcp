@@ -12,14 +12,11 @@ async fn master_file_discovery_and_calls_follow_enablement() {
     ] {
         let config: AppConfig = toml::from_str(source).unwrap();
         let (runtime, _worker) = PyodideRuntime::test_pool();
-        let server = CodeInterpreterMcpServer {
+        let server = CodeInterpreterMcpServer::with_runtime(
+            &config,
             runtime,
-            code_snippets: config.code_snippets.clone(),
-            master_files: Arc::new(config.master_files.visible_files()),
-            search_min_hits: config.search.min_hits,
-            input_limits: config.input_limits.validate().unwrap(),
-            tool_router: CodeInterpreterMcpServer::configured_tool_router(&config),
-        };
+            config.input_limits.validate().unwrap(),
+        );
         let mcp = McpTestServer::start(&config, server).await;
         let response = mcp.request("tools/list", Value::Null).await;
         let tools = response["result"]["tools"].as_array().unwrap();
