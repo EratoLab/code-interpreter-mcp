@@ -204,14 +204,11 @@ async fn call_download_tool(
     runtime: PyodideRuntime,
     url: &str,
 ) -> RunPythonCodeOutput {
-    let server = crate::CodeInterpreterMcpServer {
+    let server = crate::CodeInterpreterMcpServer::with_runtime(
+        config,
         runtime,
-        input_limits: config.input_limits.validate().unwrap(),
-        code_snippets: config.code_snippets.clone(),
-        master_files: Arc::new(config.master_files.visible_files()),
-        search_min_hits: config.search.min_hits,
-        tool_router: crate::CodeInterpreterMcpServer::configured_tool_router(config),
-    };
+        config.input_limits.validate().unwrap(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
     let router = crate::http_router(config, server);
